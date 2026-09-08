@@ -1,0 +1,10 @@
+# build outputs
+_install/
+*.o
+*.so
+*.a
+ffmpeg-vms-detector*
+# local media / captures
+*.mp4
+*.h264
+*.ts
