@@ -49,6 +49,15 @@ static const AVOption options[] = {
                  "when the parsed rate is absent or <= 0 — a stream that declares a real rate "
                  "keeps it. 0 = auto: use the container's rate if known, otherwise 30.",
         OFFSET(dec_fps), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1000, VD },
+    { "out_fps", "cap the decoded-OUTPUT frame rate to this many fps by dropping "
+                 "frames at the decoder output. Unlike a downstream 'videorate' "
+                 "(or an app-level target_fps), nothing buffers the decoded frames "
+                 "— each dropped frame is released immediately — so it decimates "
+                 "without draining the CMA pool. It lowers downstream / inference "
+                 "load, not the decode pixel rate (the HW still decodes every "
+                 "frame). The rate is measured from frame PTS, so a variable input "
+                 "rate is handled correctly. 0 = off (emit every decoded frame).",
+        OFFSET(out_fps), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1000, VD },
     { "flush_in_place", "on a seek / -stream_loop seam, keep the HW decode channel instead of "
                         "destroying and recreating it. Default 0: the channel is recreated, "
                         "which drains the decoder fully so a finite input keeps its last "

@@ -49,6 +49,12 @@ typedef struct SimaDecContext {
     int dec_fps;             /* framerate substituted when the parsed caps carry
                               * none or 0/1 (neatdecoder treats that as fatal);
                               * 0 = auto (use the container rate, else 30)      */
+    int  out_fps;            /* cap the DECODED-output rate to this many fps by
+                              * dropping frames at the decoder output (no
+                              * downstream videorate, so no buffered decoded
+                              * frames draining CMA). 0 = off (emit every frame).
+                              * Reduces downstream/inference load, NOT the decode
+                              * pixel rate. Rate is measured from frame PTS.    */
     /* On a seek / -stream_loop seam FFmpeg calls .flush. By default we flush the
      * HW decode channel IN PLACE instead of destroying + recreating it: the next
      * segment starts with an IDR that re-syncs the decoder anyway, so a channel

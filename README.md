@@ -10,6 +10,17 @@ ffmpeg -c:v h264_sima -i rtsp://camera/stream -c:v h264_sima -b:v 3M -f mpegts o
 It is a patch against a pinned FFmpeg commit plus the codec sources it adds, a one-shot installer,
 and a worked example application.
 
+It also adds two frame-rate controls the stock decoder lacks: **`-dec_fps`** lets cameras that
+declare no frame rate (`framerate=0/1`) decode at all, and **`-out_fps N`** caps the decoded-output
+rate by dropping frames at the source — decimating a 30 fps camera to, say, 5 fps for inference
+*without* a downstream `videorate` buffering decoded frames into the CMA pool:
+
+```bash
+ffmpeg -c:v h264_sima -out_fps 5 -i rtsp://camera/stream -c:v h264_sima -f mpegts out.ts
+```
+
+See [CODEC.md](CODEC.md) for both.
+
 | | |
 |---|---|
 | `sima_ffmpeg_codec.patch` | the complete patch — applies to FFmpeg `6028720d70` |

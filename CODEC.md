@@ -202,6 +202,37 @@ Nothing needs to be passed for the common case — a no-VUI camera decodes with 
 > **capsfilter** does *not* work — intersecting `0/1` with a fixed rate is empty, and fails with
 > `misconfig.media_caps` instead. It has to be an override.
 
+## Running a 30 fps camera at a lower analysis rate (`-out_fps`)
+
+A common need is to ingest a 30 fps camera but only feed inference (or an encoder / recorder) a few
+frames a second. The obvious approaches on this platform both have a sting:
+
+- a downstream `videorate`, or an application-level `target_fps`, **buffers decoded frames** to
+  reshape the rate. At density that queue draws down the fixed ~1.8 GB CMA pool (measured ~19 MB/s)
+  until allocation fails and the board reboots.
+- dropping frames *before* the decoder (e.g. by parsing fewer packets) breaks the reference chain —
+  H.264 P/B frames need their references — so it is not a valid way to decimate.
+
+`-out_fps N` caps the decoder's **output** rate by dropping decoded frames at the source: a frame is
+handed downstream only when an output interval has elapsed, otherwise it is released immediately.
+There is no `videorate`, nothing accumulates, so it decimates **without drawing down CMA**. The rate
+is measured from each frame's display PTS, so a variable-rate input is handled correctly; on a stream
+with no usable PTS it falls back to a fixed stride derived from the declared input rate.
+
+```bash
+# decode a 30 fps camera, emit 5 fps to the encoder/recorder (or an inference sink)
+ffmpeg -c:v h264_sima -out_fps 5 -i rtsp://<camera> -c:v h264_sima -f mpegts out.ts
+```
+
+| option | default | meaning |
+|---|:--:|---|
+| `-out_fps N` | 0 (off) | cap the decoded-output rate to `N` fps by dropping frames at the decoder output. `0` emits every frame |
+
+> **Scope.** `-out_fps` reduces **downstream / inference load, not the decode pixel rate** — the
+> hardware still decodes every frame (it must, to satisfy inter-frame references), so this does not
+> raise the per-core decode ceiling. It is complementary to using a camera sub-stream, not a
+> substitute. The matching decoder-native capability is requested from SiMa as `sima-neat/core#863`.
+
 ## Residual limitations you should know before deploying
 
 **1. Intermittent hang on live RTSP at start-up.** A run occasionally hangs after the model or

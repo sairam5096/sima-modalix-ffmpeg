@@ -33,6 +33,7 @@
 #include <set>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
@@ -97,6 +98,17 @@ struct SimaDecPriv {
      * timestamps are recovered by holding every submitted PTS and handing the
      * smallest outstanding one to each frame as it comes out. */
     std::multiset<int64_t> pending_pts;
+
+    /* -out_fps output-rate cap: drop decoded frames at the source so only
+     * out_fps frames/sec are handed out. 0 = off. Measured from frame PTS
+     * (last_out_pts, in pkt_timebase); a PTS-less stream falls back to a fixed
+     * stride derived from the declared input rate. No downstream videorate, so
+     * dropped frames are released immediately and never accumulate in CMA. */
+    int      out_fps       = 0;
+    int64_t  last_out_pts  = AV_NOPTS_VALUE;
+    int      out_stride    = 0;   /* PTS-less fallback: keep 1 of every stride  */
+    int64_t  out_frame_ctr = 0;
+    uint64_t out_dropped   = 0;
 };
 
 /* GStreamer timestamps are nanoseconds. */
@@ -531,22 +543,74 @@ done:
     return ret;
 }
 
+/* -out_fps: decide whether to hand this decoded frame out or drop it, to cap the
+ * emitted rate to out_fps. Rate is taken from the frame's own display PTS, so a
+ * variable input rate is handled correctly; a keeper resets the reference so the
+ * long-run average is exactly out_fps. When PTS is unavailable it falls back to a
+ * fixed stride computed once from the declared input rate. out_fps <= 0 keeps
+ * every frame. */
+bool keep_out_frame(AVCodecContext *avctx, SimaDecPriv *p, AVFrame *frame)
+{
+    if (p->out_fps <= 0)
+        return true;
+
+    if (frame->pts != AV_NOPTS_VALUE && tb_ok(avctx->pkt_timebase)) {
+        int64_t interval = av_rescale_q(1, AVRational{ 1, p->out_fps },
+                                        avctx->pkt_timebase);
+        if (interval < 1)
+            interval = 1;
+        /* small tolerance so an input that is an exact multiple (e.g. 30->5)
+         * keeps on the intended frame despite integer-rescale rounding */
+        if (p->last_out_pts == AV_NOPTS_VALUE ||
+            frame->pts - p->last_out_pts >= interval - interval / 1000) {
+            p->last_out_pts = frame->pts;
+            return true;
+        }
+        return false;
+    }
+
+    /* PTS-less fallback: keep 1 of every out_stride frames. */
+    if (p->out_stride <= 0) {
+        double in_fps = (avctx->framerate.num > 0 && avctx->framerate.den > 0)
+            ? av_q2d(avctx->framerate)
+            : (double)p->fps_num / (p->fps_den > 0 ? p->fps_den : 1);
+        long stride = (in_fps > 0.0) ? lround(in_fps / (double)p->out_fps) : 1;
+        p->out_stride = (stride > 0) ? (int)stride : 1;
+    }
+    return (p->out_frame_ctr++ % p->out_stride) == 0;
+}
+
 /* Pull one decoded frame if available within timeout. Returns 0 (got frame),
- * AVERROR(EAGAIN) (none yet), AVERROR_EOF (sink drained), or an error. */
+ * AVERROR(EAGAIN) (none yet), AVERROR_EOF (sink drained), or an error. When
+ * -out_fps is set, frames that fall between output intervals are dropped here
+ * (released immediately, nothing buffered) and the next one is pulled without
+ * blocking, so the caller only ever receives kept frames. */
 int pull_frame(AVCodecContext *avctx, SimaDecPriv *p, AVFrame *frame,
                GstClockTime timeout)
 {
-    GstSample *sample = gst_app_sink_try_pull_sample(p->sink, timeout);
-    if (sample) {
-        int ret = fill_frame(avctx, p, sample, frame);
-        gst_sample_unref(sample);
-        return ret;
+    bool first = true;
+    for (;;) {
+        GstSample *sample =
+            gst_app_sink_try_pull_sample(p->sink, first ? timeout : 0);
+        first = false;
+        if (sample) {
+            int ret = fill_frame(avctx, p, sample, frame);
+            gst_sample_unref(sample);
+            if (ret < 0)
+                return ret;
+            if (keep_out_frame(avctx, p, frame))
+                return 0;
+            /* dropped to honour -out_fps: free it and try the next, non-blocking */
+            av_frame_unref(frame);
+            p->out_dropped++;
+            continue;
+        }
+        if (gst_app_sink_is_eos(p->sink))
+            return AVERROR_EOF;
+        if (pipeline_errored(avctx, p))
+            return AVERROR_EXTERNAL;
+        return AVERROR(EAGAIN);
     }
-    if (gst_app_sink_is_eos(p->sink))
-        return AVERROR_EOF;
-    if (pipeline_errored(avctx, p))
-        return AVERROR_EXTERNAL;
-    return AVERROR(EAGAIN);
 }
 
 /* Block until the next frame or end-of-stream. Used once draining has begun;
@@ -712,6 +776,7 @@ int ff_sima_dec_init(AVCodecContext *avctx)
     if (!p)
         return AVERROR(ENOMEM);
     ctx->priv = p;
+    p->out_fps = ctx->out_fps;   /* output-rate cap; 0 = off (see keep_out_frame) */
 
     p->pkt = av_packet_alloc();
     if (!p->pkt)
