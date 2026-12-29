@@ -33,9 +33,18 @@ They appear in `ffmpeg -decoders | grep sima` and `ffmpeg -encoders | grep sima`
 - **Output pixel format:** `NV12` (default) or `YUV420P` (`-out_fmt yuv420p`).
 - **Resolutions:** validated 320×240, 352×288, 640×360, 640×480, 704×576, 1280×720,
   1920×1080; the VCU supports up to 4K.
-- **Element selection:** auto — prefers `neatdecoder` (the working element on current Neat
-  SDKs), falls back to legacy `simaaidecoder` on older platforms; override with `-decoder`.
-  No flag needed on SDK 2.1.2 / Neat 0.3.0.
+- **Element selection:** auto — `neatdecoder` only. On SDK 3.x / Neat 0.6 the Neat GStreamer
+  plugins live in `/usr/lib/aarch64-linux-gnu/neat/gst-plugins`, outside GStreamer's default
+  search path; the codecs register that directory themselves at init
+  (`SIMA_NEAT_GST_PLUGIN_DIR` overrides it), so no `GST_PLUGIN_PATH` is needed. The legacy
+  `simaaidecoder` is **never picked automatically** (it has no working decode service on 3.x and
+  hung); name it with `-decoder simaaidecoder` only on an old SDK. If `neatdecoder` cannot be
+  found the codec fails at init with an error instead of falling back.
+- **Failure behaviour:** a hardware fault (pipeline error, or `-stall_timeout` seconds with the
+  input queue full and no output) is reported once as an error and the stream then ends; a run
+  that decoded nothing exits non-zero (`Conversion failed!`, exit 69). Add `-xerror` to exit
+  non-zero on the first error. Pipeline teardown is bounded (5 s), so a wedged element can no
+  longer make ffmpeg ignore SIGTERM.
 
 **Decoder options** (`-h decoder=h264_sima`):
 
@@ -47,7 +56,8 @@ They appear in `ffmpeg -decoders | grep sima` and `ffmpeg -encoders | grep sima`
 | `-memory_opt` | **[new]** internal decoder memory optimisation (`memory-opt`); **default on** |
 | `-dec_fps` | **[new]** frame rate presented to the HW decoder when the stream declares none (cameras whose SPS omits VUI timing parse as `framerate=0/1`, which `neatdecoder` rejects as fatal — `sima-neat/core#857`). Only applied when the parsed rate is absent or <= 0; a stream with a real rate keeps it. **default 0 = auto** (container rate if known, else 30) |
 | `-flush_in_place` | **[new]** on a seek / `-stream_loop` seam, keep the HW decode channel instead of destroying + recreating it; **default 0 (off)**. The default recreates the channel, which drains the decoder fully so a finite input keeps its last frames, and was verified safe at 10 concurrent looping streams (0 malfunctions). **Setting `1` is not recommended:** on seam-heavy input it measured ~2.4x *worse* (1912 vs 4538-5124 frames over the same window), as well as costing the tail. Note that either way a seek/loop seam is expensive on this build (~13 s per seam) — live sources never seek and are unaffected |
-| `-decoder` | GStreamer decode element override (`simaaidecoder`, `neatdecoder`) |
+| `-decoder` | GStreamer decode element; empty = auto (`neatdecoder`). The legacy `simaaidecoder` is used only when named here |
+| `-stall_timeout` | **[new]** seconds with the input queue full and no decoded frame before the decoder fails with an error instead of waiting. **Default 10**, 0 = never |
 | `-queue_bytes` | max compressed bytes buffered toward the HW decoder before input is throttled; bounds host memory when the VCU stalls or is over-subscribed. **Default 4194304**, 0 = unbounded |
 | `-packed_out` | emit decoded frames in a single tightly-packed allocation so a downstream SiMa encoder can consume them without a repacking copy. **Default on**; 0 = FFmpeg's padded default layout |
 | `-startup_timeout` | **[new]** start-up watchdog: if the decoder produces no frame within this many seconds of channel start, the stream is ended with an error log so the application can retry it (rarely, ~1 in 10 concurrent live-RTSP starts, the shared decode daemon accepts a channel and never delivers a frame; without this the stream sits at 0 fps forever and ignores SIGTERM). **Default 10**, 0 = disabled |
@@ -79,7 +89,9 @@ ffmpeg -c:v h264_sima -rtsp_transport tcp -i rtsp://cam/stream out.yuv
 |--------|---------|
 | `-profile` | `baseline`/`main`/`high` (H.264) or `main` (H.265); empty = default |
 | `-level` | e.g. `4.1`, `5.0`; empty = element default |
-| `-sima_encoder` | GStreamer encode element override (`simaaiencoder`, `neatencoder`) |
+| `-sima_encoder` | GStreamer encode element; empty = auto (`neatencoder`, fed through `neatencoderinput` when present — Neat 0.6 `neatencoder` accepts only NV12 in encoder DMA-BUF surfaces, so system-memory NV12 and I420 are converted there). The legacy `simaaiencoder` is used only when named here |
+| `-g` | **[new]** GOP length in frames → `enc-gop-length`. Default unset (element default); FFmpeg's generic default of 12 is not applied |
+| `-stall_timeout` | **[new]** seconds with the input queue full and no encoded packet before the encoder fails with an error instead of waiting. **Default 10**, 0 = never |
 | `-queue_frames` | max raw frames buffered toward the HW encoder before input is throttled; bounds host memory when the VCU stalls or is over-subscribed. **Default 8**, 0 = unbounded |
 | `-zerocopy_in` | hand FFmpeg's frame memory to the HW encoder without a packing copy when the image is already tightly packed. **Default on**; 0 = always copy |
 

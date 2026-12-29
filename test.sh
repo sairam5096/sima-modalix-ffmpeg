@@ -72,11 +72,24 @@ fi
 # --- B) HW decode -----------------------------------------------------------
 hdr "B) HW decode  (gst-encoded h264) -> h264_sima -> raw"
 if command -v gst-launch-1.0 >/dev/null 2>&1; then
-  # pick the working HW encode element for this SDK (neat* on 0.1.0/0.3.0, simaai* on older)
-  ENCEL=$(gst-inspect-1.0 neatencoder >/dev/null 2>&1 && echo neatencoder || echo simaaiencoder)
+  # Neat >= 0.6 (SDK 3.x) keeps its GStreamer plugins outside the default search
+  # path, so gst-inspect/gst-launch cannot see neatencoder without this (the
+  # ffmpeg codecs register the directory themselves).
+  NEAT_GST="${SIMA_NEAT_GST_PLUGIN_DIR:-/usr/lib/aarch64-linux-gnu/neat/gst-plugins}"
+  [ -d "$NEAT_GST" ] && export GST_PLUGIN_PATH="$NEAT_GST${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
+  # pick the working HW encode chain for this SDK. neatencoder on 0.6 needs its
+  # input in encoder DMA-BUF surfaces, which neatencoderinput provides.
+  if gst-inspect-1.0 neatencoderinput >/dev/null 2>&1; then
+    ENCEL="neatencoderinput ! video/x-raw,format=NV12 ! neatencoder"
+  elif gst-inspect-1.0 neatencoder >/dev/null 2>&1; then
+    ENCEL=neatencoder
+  else
+    ENCEL=simaaiencoder
+  fi
+  echo "  reference encode element: $ENCEL"
   gst-launch-1.0 -e videotestsrc num-buffers=120 \
     ! video/x-raw,format=NV12,width=1280,height=720,framerate=30/1 \
-    ! "$ENCEL" enc-type=h264 enc-fmt=NV12 enc-width=1280 enc-height=720 enc-bitrate=4000 enc-profile=high \
+    ! $ENCEL enc-type=h264 enc-fmt=NV12 enc-width=1280 enc-height=720 enc-bitrate=4000 enc-profile=high \
     ! h264parse ! filesink location="$TMP/hwtest.h264" >/dev/null 2>"$TMP/B_gst.log"
   "$FF" -hide_banner -c:v h264_sima -i "$TMP/hwtest.h264" -f rawvideo -pix_fmt nv12 -y "$TMP/out.nv12" 2>"$TMP/B.log"
   frames=$(python3 -c "import os;print(int(os.path.getsize('$TMP/out.nv12')/(1280*720*3//2)))" 2>/dev/null)

@@ -85,6 +85,10 @@ typedef struct SimaDecContext {
     const char *admission_token_hi;    /* lease token high 64b, decimal string */
     const char *admission_token_lo;    /* lease token low 64b, decimal string  */
 
+    /* Fail (instead of waiting forever) when the hardware decoder has accepted
+     * input but produced no frame for this many seconds. 0 = never fail. */
+    int stall_timeout;
+
     void *priv;              /* opaque -> SimaDecPriv (C++)                 */
 } SimaDecContext;
 

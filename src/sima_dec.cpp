@@ -29,7 +29,11 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <chrono>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <cstdint>
 #include <cstring>
@@ -42,6 +46,7 @@
 
 extern "C" {
 #include "libavutil/imgutils.h"
+#include "libavutil/time.h"
 #include "libavutil/frame.h"
 #include "libavutil/log.h"
 #include "libavutil/mathematics.h"
@@ -83,6 +88,10 @@ struct SimaDecPriv {
     AVCodecContext *avctx_for_log = nullptr;
     bool header_sent = false;  /* in-band SPS/PPS pushed (RTSP/out-of-band) */
     bool hw_warned   = false;  /* "not keeping up" warning logged once      */
+    int64_t  stall_since_us = 0; /* see stall_expired(); 0 = not stalled     */
+    bool     failed         = false; /* fatal error reported; stream is ended  */
+    bool     abandoned      = false; /* a wedged pipeline was left running     */
+    uint64_t frames_out     = 0; /* decoded frames pulled from the element   */
     bool packed_warned = false; /* warn once if packed_out is overridden      */
     bool layout_logged = false; /* report decoded buffer layout once         */
 
@@ -114,13 +123,81 @@ struct SimaDecPriv {
 /* GStreamer timestamps are nanoseconds. */
 constexpr AVRational GST_TB = { 1, GST_SECOND };
 
+/* Stop and release a pipeline without risking a hang. A wedged element can
+ * block set_state(NULL) forever (its streaming thread never returns), and since
+ * fftools closes codecs on SIGTERM too, that made the whole process ignore
+ * SIGTERM. Run the stop on a helper thread and wait at most TEARDOWN_WAIT; if
+ * it has not finished by then, abandon the pipeline (the helper keeps its
+ * references) so the caller can carry on and the process can exit — the OS
+ * reclaims everything at exit. Returns false when the pipeline was abandoned. */
+constexpr int TEARDOWN_WAIT_MS = 5000;
+bool stop_pipeline_bounded(GstElement *pipeline, GstAppSrc *src, GstAppSink *sink)
+{
+    struct Done { std::mutex m; std::condition_variable cv; bool done = false; };
+    auto st = std::make_shared<Done>();
+    std::thread([st, pipeline, src, sink] {
+        gst_element_set_state(pipeline, GST_STATE_NULL);
+        if (src)  gst_object_unref(src);
+        if (sink) gst_object_unref(sink);
+        gst_object_unref(pipeline);
+        std::lock_guard<std::mutex> l(st->m);
+        st->done = true;
+        st->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> l(st->m);
+    return st->cv.wait_for(l, std::chrono::milliseconds(TEARDOWN_WAIT_MS),
+                           [&] { return st->done; });
+}
+
+/* Stall watchdog. stall_since_us is set when the input queue is found full
+ * with no output, and cleared by any output or by the queue draining; if it
+ * stays set for stall_timeout seconds the channel is wedged and we FAIL with an
+ * error rather than trickling one more input in every few seconds (which looks
+ * like a hang to the caller). Live-input gaps cannot trip it: the queue is
+ * empty during a gap. */
+bool stall_expired(AVCodecContext *avctx, int64_t &stall_since_us, int timeout_s,
+                   const char *what)
+{
+    const int64_t now = av_gettime_relative();
+    if (!stall_since_us)
+        stall_since_us = now;
+    if (timeout_s <= 0 || now - stall_since_us < (int64_t)timeout_s * 1000000)
+        return false;
+    av_log(avctx, AV_LOG_ERROR,
+           "SiMa hardware %s produced no output for %d s with input queued; "
+           "failing instead of waiting (raise -stall_timeout, or 0 to disable)\n",
+           what, timeout_s);
+    return true;
+}
+
+
 inline bool tb_ok(const AVRational &tb) { return tb.num > 0 && tb.den > 0; }
 
 /* gst_init() exactly once for the whole process. */
+/* Neat >= 0.6 (SDK 3.x) installs neatdecoder / neatencoder / neatencoderinput in
+ * /usr/lib/<triplet>/neat/gst-plugins, which is NOT on GStreamer's default
+ * search path. Without this the auto-pick could not see them and fell back to
+ * the legacy simaai* elements, which have no working codec service on 3.x and
+ * hang. Scan the Neat directory once at init (SIMA_NEAT_GST_PLUGIN_DIR
+ * overrides the location; GST_PLUGIN_PATH keeps working as before). */
+void register_neat_plugins()
+{
+    GstElementFactory *f = gst_element_factory_find("neatdecoder");
+    if (f) { gst_object_unref(f); return; }          /* already visible */
+    GstRegistry *reg = gst_registry_get();
+    const char *env = g_getenv("SIMA_NEAT_GST_PLUGIN_DIR");
+    const char *dirs[] = { env,
+                           "/usr/lib/aarch64-linux-gnu/neat/gst-plugins",
+                           "/usr/lib/neat/gst-plugins" };
+    for (const char *d : dirs)
+        if (d && *d && g_file_test(d, G_FILE_TEST_IS_DIR))
+            gst_registry_scan_path(reg, d);
+}
+
 void ensure_gst_init()
 {
     static std::once_flag once;
-    std::call_once(once, []{ gst_init(nullptr, nullptr); });
+    std::call_once(once, []{ gst_init(nullptr, nullptr); register_neat_plugins(); });
 }
 
 /* Pick the decode element. Honour an explicit -decoder if its factory exists;
@@ -140,13 +217,16 @@ const char *pick_decoder_element(AVCodecContext *avctx, SimaDecContext *ctx)
                "requested decode element '%s' not found\n", ctx->decoder_element);
         return nullptr;
     }
-    /* On current Neat SDKs (0.1.0/0.3.0) neatdecoder is the working element; the
-     * legacy simaaidecoder is still in the gst registry but cannot connect to the
-     * decode daemon. Fall back to simaaidecoder for older SDKs. Override: -decoder. */
+    /* neatdecoder is the working element on every Neat SDK. The legacy
+     * simaaidecoder is still registered on 3.x but has no working decode
+     * service there and hangs, so it is never picked automatically; name it
+     * with -decoder simaaidecoder to force it on an old SDK. */
     if (have("neatdecoder"))
         return "neatdecoder";
-    if (have("simaaidecoder"))
-        return "simaaidecoder";
+    av_log(avctx, AV_LOG_ERROR,
+           "neatdecoder not found. Install the Neat runtime (sima-neat) or point "
+           "SIMA_NEAT_GST_PLUGIN_DIR / GST_PLUGIN_PATH at its gst-plugins "
+           "directory (e.g. /usr/lib/aarch64-linux-gnu/neat/gst-plugins).\n");
     return nullptr;
 }
 
@@ -594,6 +674,8 @@ int pull_frame(AVCodecContext *avctx, SimaDecPriv *p, AVFrame *frame,
             gst_app_sink_try_pull_sample(p->sink, first ? timeout : 0);
         first = false;
         if (sample) {
+            p->stall_since_us = 0;
+            p->frames_out++;
             int ret = fill_frame(avctx, p, sample, frame);
             gst_sample_unref(sample);
             if (ret < 0)
@@ -629,6 +711,15 @@ int drain_pull(AVCodecContext *avctx, SimaDecPriv *p, AVFrame *frame)
         if (pipeline_errored(avctx, p))
             return AVERROR_EXTERNAL;
         if (++idle >= DRAIN_MAX_IDLE) {
+            if (p->frames_out == 0) {
+                /* Input was accepted but not one frame ever came out: the
+                 * decode element is not working. Exit with an error, not a
+                 * silent empty "success". */
+                av_log(avctx, AV_LOG_ERROR,
+                       "SiMa decoder produced no frames at all; failing (check the "
+                       "decode element and the codec service)\n");
+                return AVERROR_EXTERNAL;
+            }
             av_log(avctx, AV_LOG_WARNING,
                    "no decoded output for %d ms while draining; ending stream "
                    "(decoder may be stalled)\n", (int)(DRAIN_MAX_IDLE * 100));
@@ -749,11 +840,13 @@ int feed_packet(AVCodecContext *avctx, SimaDecPriv *p, AVPacket *pkt)
 
 void teardown(SimaDecPriv *p)
 {
-    if (p->pipeline) {
-        gst_element_set_state(p->pipeline, GST_STATE_NULL);
-        if (p->src)  gst_object_unref(p->src);
-        if (p->sink) gst_object_unref(p->sink);
-        gst_object_unref(p->pipeline);
+    if (p->pipeline && !stop_pipeline_bounded(p->pipeline, p->src, p->sink)) {
+        /* The framerate probe on that pipeline still points at p, so p must
+         * outlive it: ff_sima_dec_close() leaks p instead of freeing it. */
+        p->abandoned = true;
+        av_log(p->avctx_for_log, AV_LOG_ERROR,
+               "SiMa decode pipeline did not stop within %d ms; abandoning it so "
+               "the process can exit\n", TEARDOWN_WAIT_MS);
     }
     p->pipeline = nullptr;
     p->src = nullptr;
@@ -796,7 +889,28 @@ int ff_sima_dec_init(AVCodecContext *avctx)
     return 0;
 }
 
+static int receive_frame_impl(AVCodecContext *avctx, AVFrame *frame);
+
+/* A hardware fault is reported ONCE as an error; afterwards the decoder reports
+ * end-of-stream, so ffmpeg finishes the stream (and the run) instead of feeding
+ * every remaining packet into a dead channel. fftools counts decode errors as
+ * non-fatal: use -xerror to exit non-zero immediately on the first one. */
 int ff_sima_dec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+{
+    SimaDecContext *ctx = (SimaDecContext *)avctx->priv_data;
+    SimaDecPriv *p = (SimaDecPriv *)ctx->priv;
+    if (p && p->failed)
+        return AVERROR_EOF;
+    int ret = receive_frame_impl(avctx, frame);
+    if (ret == AVERROR_EXTERNAL && p) {
+        p->failed = true;
+        av_log(avctx, AV_LOG_ERROR,
+               "SiMa hardware decode failed; ending this stream\n");
+    }
+    return ret;
+}
+
+static int receive_frame_impl(AVCodecContext *avctx, AVFrame *frame)
 {
     SimaDecContext *ctx = (SimaDecContext *)avctx->priv_data;
     SimaDecPriv *p = (SimaDecPriv *)ctx->priv;
@@ -844,9 +958,13 @@ int ff_sima_dec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
                 return ret;
             if (pipeline_errored(avctx, p))
                 return AVERROR_EXTERNAL;
+            if (stall_expired(avctx, p->stall_since_us, ctx->stall_timeout, "decode"))
+                return AVERROR_EXTERNAL;
             if (++waited >= DRAIN_MAX_IDLE)
                 break;                    /* HW may be wedged; don't hang here */
         }
+        if (gst_app_src_get_current_level_bytes(p->src) < (guint64)ctx->queue_bytes)
+            p->stall_since_us = 0;        /* queue drained: the channel is moving */
     }
 
     /* 3) Pull one input packet and feed it. p->pkt must be clean here:
@@ -959,7 +1077,8 @@ int ff_sima_dec_close(AVCodecContext *avctx)
         return 0;
     teardown(p);
     av_packet_free(&p->pkt);
-    delete p;
+    if (!p->abandoned)
+        delete p;        /* else leaked on purpose: see teardown() */
     ctx->priv = nullptr;
     return 0;
 }

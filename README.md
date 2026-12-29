@@ -38,6 +38,12 @@ See [CODEC.md](CODEC.md) for both.
 ./test.sh        # verifies encode, decode, transcode, HEVC round-trip
 ```
 
+**SDK 3.x / Neat 0.6:** supported as-is — the codecs find the Neat GStreamer plugins on their own
+(they moved to `/usr/lib/aarch64-linux-gnu/neat/gst-plugins`), always use `neatdecoder` /
+`neatencoder` (the encoder is fed through `neatencoderinput`, which 0.6 requires), and exit with an
+error instead of hanging when the hardware path stalls. Verified on 3.0.0 + Neat 0.6.0:
+`test.sh` 5/5. See [CAPABILITIES.md](CAPABILITIES.md) for `-stall_timeout` and `-g`.
+
 `install.sh` does not touch a system FFmpeg. Read **[CODEC.md](CODEC.md)** next — it covers the
 options that matter, how to size buffers for multi-camera work, measured capacity, and the residual
 limitations you should know about before deploying.

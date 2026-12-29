@@ -28,7 +28,11 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <chrono>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <queue>
 #include <cstdint>
 #include <cstring>
@@ -40,6 +44,7 @@
 
 extern "C" {
 #include "libavutil/imgutils.h"
+#include "libavutil/time.h"
 #include "libavutil/frame.h"
 #include "libavutil/log.h"
 #include "libavutil/mathematics.h"
@@ -73,6 +78,9 @@ struct SimaEncPriv {
      * and eventually an OOM. Set from the frame size at build time. */
     guint64 queue_max = 0;
     bool    hw_warned = false;   /* log the "not keeping up" warning once */
+    int64_t stall_since_us = 0;  /* see stall_expired(); 0 = not stalled  */
+    bool    failed         = false; /* fatal error reported; stream is ended */
+    uint64_t packets_out   = 0;  /* encoded packets pulled from the element */
     bool    ts_source_logged = false; /* report the timestamp source once      */
     bool    zc_logged = false;   /* report the input path (wrap/copy) once     */
     int64_t last_pts = AV_NOPTS_VALUE; /* enforce strictly increasing output   */
@@ -84,12 +92,87 @@ struct SimaEncPriv {
 };
 
 constexpr AVRational GST_TB = { 1, GST_SECOND };
+
+/* Stop and release a pipeline without risking a hang. A wedged element can
+ * block set_state(NULL) forever (its streaming thread never returns), and since
+ * fftools closes codecs on SIGTERM too, that made the whole process ignore
+ * SIGTERM. Run the stop on a helper thread and wait at most TEARDOWN_WAIT; if
+ * it has not finished by then, abandon the pipeline (the helper keeps its
+ * references) so the caller can carry on and the process can exit — the OS
+ * reclaims everything at exit. Returns false when the pipeline was abandoned. */
+constexpr int TEARDOWN_WAIT_MS = 5000;
+bool stop_pipeline_bounded(GstElement *pipeline, GstAppSrc *src, GstAppSink *sink)
+{
+    struct Done { std::mutex m; std::condition_variable cv; bool done = false; };
+    auto st = std::make_shared<Done>();
+    std::thread([st, pipeline, src, sink] {
+        gst_element_set_state(pipeline, GST_STATE_NULL);
+        if (src)  gst_object_unref(src);
+        if (sink) gst_object_unref(sink);
+        gst_object_unref(pipeline);
+        std::lock_guard<std::mutex> l(st->m);
+        st->done = true;
+        st->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> l(st->m);
+    return st->cv.wait_for(l, std::chrono::milliseconds(TEARDOWN_WAIT_MS),
+                           [&] { return st->done; });
+}
+
+/* Stall watchdog. stall_since_us is set when the input queue is found full
+ * with no output, and cleared by any output or by the queue draining; if it
+ * stays set for stall_timeout seconds the channel is wedged and we FAIL with an
+ * error rather than trickling one more input in every few seconds (which looks
+ * like a hang to the caller). Live-input gaps cannot trip it: the queue is
+ * empty during a gap. */
+bool stall_expired(AVCodecContext *avctx, int64_t &stall_since_us, int timeout_s,
+                   const char *what)
+{
+    const int64_t now = av_gettime_relative();
+    if (!stall_since_us)
+        stall_since_us = now;
+    if (timeout_s <= 0 || now - stall_since_us < (int64_t)timeout_s * 1000000)
+        return false;
+    av_log(avctx, AV_LOG_ERROR,
+           "SiMa hardware %s produced no output for %d s with input queued; "
+           "failing instead of waiting (raise -stall_timeout, or 0 to disable)\n",
+           what, timeout_s);
+    return true;
+}
+
 inline bool tb_ok(const AVRational &tb) { return tb.num > 0 && tb.den > 0; }
+
+/* Neat >= 0.6 (SDK 3.x) installs neatdecoder / neatencoder / neatencoderinput in
+ * /usr/lib/<triplet>/neat/gst-plugins, which is NOT on GStreamer's default
+ * search path. Without this the auto-pick could not see them and fell back to
+ * the legacy simaai* elements, which have no working codec service on 3.x and
+ * hang. Scan the Neat directory once at init (SIMA_NEAT_GST_PLUGIN_DIR
+ * overrides the location; GST_PLUGIN_PATH keeps working as before). */
+void register_neat_plugins()
+{
+    GstElementFactory *f = gst_element_factory_find("neatencoder");
+    if (f) { gst_object_unref(f); return; }          /* already visible */
+    GstRegistry *reg = gst_registry_get();
+    const char *env = g_getenv("SIMA_NEAT_GST_PLUGIN_DIR");
+    const char *dirs[] = { env,
+                           "/usr/lib/aarch64-linux-gnu/neat/gst-plugins",
+                           "/usr/lib/neat/gst-plugins" };
+    for (const char *d : dirs)
+        if (d && *d && g_file_test(d, G_FILE_TEST_IS_DIR))
+            gst_registry_scan_path(reg, d);
+}
 
 void ensure_gst_init()
 {
     static std::once_flag once;
-    std::call_once(once, []{ gst_init(nullptr, nullptr); });
+    std::call_once(once, []{ gst_init(nullptr, nullptr); register_neat_plugins(); });
+}
+
+bool have_element(const char *name)
+{
+    GstElementFactory *f = gst_element_factory_find(name);
+    if (f) { gst_object_unref(f); return true; }
+    return false;
 }
 
 const char *pick_encoder_element(AVCodecContext *avctx, SimaEncContext *ctx)
@@ -106,13 +189,15 @@ const char *pick_encoder_element(AVCodecContext *avctx, SimaEncContext *ctx)
                ctx->encoder_element);
         return nullptr;
     }
-    /* On current Neat SDKs (0.1.0/0.3.0) neatencoder is the working element; the
-     * legacy simaaiencoder is still in the gst registry but cannot connect to the
-     * encode daemon. Fall back to simaaiencoder for older SDKs. Override: -sima_encoder. */
+    /* neatencoder is the working element on every Neat SDK. The legacy
+     * simaaiencoder is never picked automatically; name it with
+     * -sima_encoder simaaiencoder to force it on an old SDK. */
     if (have("neatencoder"))
         return "neatencoder";
-    if (have("simaaiencoder"))
-        return "simaaiencoder";
+    av_log(avctx, AV_LOG_ERROR,
+           "neatencoder not found. Install the Neat runtime (sima-neat) or point "
+           "SIMA_NEAT_GST_PLUGIN_DIR / GST_PLUGIN_PATH at its gst-plugins "
+           "directory (e.g. /usr/lib/aarch64-linux-gnu/neat/gst-plugins).\n");
     return nullptr;
 }
 
@@ -164,7 +249,17 @@ int build_pipeline(AVCodecContext *avctx, SimaEncContext *ctx, SimaEncPriv *p)
 
     p->nv12 = (avctx->pix_fmt != AV_PIX_FMT_YUV420P);
     const char *raw_fmt = p->nv12 ? "NV12" : "I420";
-    const char *enc_fmt = p->nv12 ? "NV12" : "YUV420P";
+
+    /* neatencoder (Neat 0.6 / SDK 3.x) only accepts NV12 in encoder DMA-BUF
+     * surfaces; system-memory input fails with "Encoder requires standard
+     * DMA-BUF memory" and I420 is refused. Neat's own graphs put
+     * neatencoderinput in front of it, which converts system-memory NV12 / I420
+     * into encoder NV12 surfaces, so do the same whenever it is available. */
+    const bool use_encin = strcmp(elem, "neatencoder") == 0 &&
+                           have_element("neatencoderinput");
+    const char *encin   = use_encin
+        ? "neatencoderinput name=encin ! video/x-raw,format=NV12 ! " : "";
+    const char *enc_fmt = (use_encin || p->nv12) ? "NV12" : "YUV420P";
 
     /* framerate: prefer avctx->framerate, else invert time_base, else 30. */
     if (avctx->framerate.num > 0 && avctx->framerate.den > 0)
@@ -206,6 +301,10 @@ int build_pipeline(AVCodecContext *avctx, SimaEncContext *ctx, SimaEncPriv *p)
         ? g_strdup("")
         : g_strdup(" ip-queue-max-buffers=8 ip-queue-min-buffers=4");
 
+    /* -g -> exact GOP length (frames). Unset (-1) keeps the element default. */
+    gchar *gop = avctx->gop_size > 0
+        ? g_strdup_printf(" enc-gop-length=%d", avctx->gop_size) : g_strdup("");
+
     /* Caller-supplied element properties, appended last so they override. */
     gchar *xprops = (ctx->extra_props && ctx->extra_props[0])
         ? g_strdup_printf(" %s", ctx->extra_props) : g_strdup("");
@@ -214,15 +313,16 @@ int build_pipeline(AVCodecContext *avctx, SimaEncContext *ctx, SimaEncPriv *p)
         "appsrc name=src is-live=false block=false max-bytes=0 format=time "
             "do-timestamp=false caps=video/x-raw,format=%s,width=%d,height=%d,"
             "framerate=%d/%d ! "
-        "%s name=enc enc-type=%s enc-fmt=%s enc-width=%d enc-height=%d "
-            "enc-bitrate=%d enc-frame-rate=%d enc-profile=%s%s%s%s ! "
+        "%s%s name=enc enc-type=%s enc-fmt=%s enc-width=%d enc-height=%d "
+            "enc-bitrate=%d enc-frame-rate=%d enc-profile=%s%s%s%s%s ! "
         "%s ! "
         "appsink name=sink sync=false max-buffers=8 drop=false "
             "caps=%s,stream-format=byte-stream",
         raw_fmt, w, h, p->fr.num, p->fr.den,
-        elem, enc_type, enc_fmt, w, h, kbps, fps, profile, lvl, qtune, xprops,
+        encin, elem, enc_type, enc_fmt, w, h, kbps, fps, profile, lvl, gop, qtune, xprops,
         parser, media);
     g_free(lvl);
+    g_free(gop);
     g_free(qtune);
     g_free(xprops);
 
@@ -271,8 +371,9 @@ int build_pipeline(AVCodecContext *avctx, SimaEncContext *ctx, SimaEncPriv *p)
         return AVERROR_EXTERNAL;
     }
     p->built = true;
-    av_log(avctx, AV_LOG_VERBOSE, "SiMa %s encode via %s (%dx%d %s %dkbps @%dfps %s)\n",
-           hevc ? "HEVC" : "H.264", elem, w, h, raw_fmt, kbps, fps, profile);
+    av_log(avctx, AV_LOG_VERBOSE, "SiMa %s encode via %s%s (%dx%d %s %dkbps @%dfps %s)\n",
+           hevc ? "HEVC" : "H.264", use_encin ? "neatencoderinput + " : "", elem,
+           w, h, raw_fmt, kbps, fps, profile);
     return 0;
 }
 
@@ -460,6 +561,8 @@ int pull_packet(AVCodecContext *avctx, SimaEncPriv *p, AVPacket *pkt,
 {
     GstSample *sample = gst_app_sink_try_pull_sample(p->sink, timeout);
     if (sample) {
+        p->stall_since_us = 0;
+        p->packets_out++;
         int ret = fill_packet(avctx, p, sample, pkt);
         gst_sample_unref(sample);
         return ret;
@@ -481,6 +584,12 @@ int drain_pull(AVCodecContext *avctx, SimaEncPriv *p, AVPacket *pkt)
         if (pipeline_errored(avctx, p))
             return AVERROR_EXTERNAL;
         if (++idle >= DRAIN_MAX_IDLE) {
+            if (p->packets_out == 0) {
+                av_log(avctx, AV_LOG_ERROR,
+                       "SiMa encoder produced no packets at all; failing (check the "
+                       "encode element and the codec service)\n");
+                return AVERROR_EXTERNAL;
+            }
             av_log(avctx, AV_LOG_WARNING,
                    "no encoded output for %d ms while draining; ending stream\n",
                    (int)(DRAIN_MAX_IDLE * 100));
@@ -491,12 +600,10 @@ int drain_pull(AVCodecContext *avctx, SimaEncPriv *p, AVPacket *pkt)
 
 void teardown(SimaEncPriv *p)
 {
-    if (p->pipeline) {
-        gst_element_set_state(p->pipeline, GST_STATE_NULL);
-        if (p->src)  gst_object_unref(p->src);
-        if (p->sink) gst_object_unref(p->sink);
-        gst_object_unref(p->pipeline);
-    }
+    if (p->pipeline && !stop_pipeline_bounded(p->pipeline, p->src, p->sink))
+        av_log(nullptr, AV_LOG_ERROR,
+               "SiMa encode pipeline did not stop within %d ms; abandoning it so "
+               "the process can exit\n", TEARDOWN_WAIT_MS);
     p->pipeline = nullptr;
     p->src = nullptr;
     p->sink = nullptr;
@@ -522,7 +629,26 @@ int ff_sima_enc_init(AVCodecContext *avctx)
     return build_pipeline(avctx, ctx, p);
 }
 
+static int receive_packet_impl(AVCodecContext *avctx, AVPacket *pkt);
+
+/* Report a hardware fault ONCE, then end the stream (EOF) so ffmpeg finishes
+ * instead of feeding every remaining frame into a dead channel. */
 int ff_sima_enc_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
+{
+    SimaEncContext *ctx = (SimaEncContext *)avctx->priv_data;
+    SimaEncPriv *p = (SimaEncPriv *)ctx->priv;
+    if (p && p->failed)
+        return AVERROR_EOF;
+    int ret = receive_packet_impl(avctx, pkt);
+    if (ret == AVERROR_EXTERNAL && p) {
+        p->failed = true;
+        av_log(avctx, AV_LOG_ERROR,
+               "SiMa hardware encode failed; ending this stream\n");
+    }
+    return ret;
+}
+
+static int receive_packet_impl(AVCodecContext *avctx, AVPacket *pkt)
 {
     SimaEncContext *ctx = (SimaEncContext *)avctx->priv_data;
     SimaEncPriv *p = (SimaEncPriv *)ctx->priv;
@@ -569,9 +695,13 @@ int ff_sima_enc_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
                 return ret;
             if (pipeline_errored(avctx, p))
                 return AVERROR_EXTERNAL;
+            if (stall_expired(avctx, p->stall_since_us, ctx->stall_timeout, "encode"))
+                return AVERROR_EXTERNAL;
             if (++waited >= DRAIN_MAX_IDLE)
                 break;                    /* HW may be wedged; don't hang here */
         }
+        if (gst_app_src_get_current_level_bytes(p->src) < p->queue_max)
+            p->stall_since_us = 0;        /* queue drained: the channel is moving */
     }
 
     /* 3) Pull one input frame and feed it. */

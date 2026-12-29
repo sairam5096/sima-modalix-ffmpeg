@@ -80,7 +80,7 @@ say "3/6  SiMa codec daemons (decoder.service / encoder.service)"
 # with "Connection refused".
 for svc in decoder.service encoder.service; do
   if ! systemctl list-unit-files 2>/dev/null | grep -q "^$svc"; then
-    echo "WARNING: $svc not found — is simaai codec stack installed? (skipping)"
+    echo "NOTE: $svc not found — expected on SDK 3.x / Neat 0.6 (codecs run in-process, no daemon); skipping"
   elif [ "$(systemctl is-active "$svc" 2>/dev/null)" = "active" ]; then
     # Already running: no need for root at all on a properly provisioned board.
     echo "$svc: active"
@@ -92,6 +92,9 @@ for svc in decoder.service encoder.service; do
 done
 # Confirm a working gst decode+encode element loads (non-fatal). Current Neat SDKs
 # (0.1.0/0.3.0) provide neat*; older platforms provide simaai* — either is fine.
+# Neat >= 0.6 (SDK 3.x) installs its plugins outside GStreamer's default path.
+NEAT_GST="${SIMA_NEAT_GST_PLUGIN_DIR:-/usr/lib/aarch64-linux-gnu/neat/gst-plugins}"
+[ -d "$NEAT_GST" ] && export GST_PLUGIN_PATH="$NEAT_GST${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
 for pair in "neatdecoder simaaidecoder" "neatencoder simaaiencoder"; do
   found=""
   for e in $pair; do gst-inspect-1.0 "$e" >/dev/null 2>&1 && { echo "$e: OK"; found=1; break; }; done

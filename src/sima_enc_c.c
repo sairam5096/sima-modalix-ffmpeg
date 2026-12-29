@@ -32,11 +32,15 @@ static const AVOption options[] = {
         OFFSET(profile), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, VE },
     { "level", "encode level, e.g. 4.0 4.1 4.2 5.0 5.1 5.2 (empty = element default)",
         OFFSET(level), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, VE },
-    { "sima_encoder", "GStreamer encode element (simaaiencoder, neatencoder); empty = auto",
+    { "sima_encoder", "GStreamer encode element; empty = auto (neatencoder). The legacy simaaiencoder is "
+                      "only used when named here explicitly",
         OFFSET(encoder_element), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, VE },
     { "queue_frames", "max raw frames buffered toward the HW encoder before input is throttled; "
                       "bounds host memory when the VCU stalls or is over-subscribed (0 = unbounded)",
         OFFSET(queue_frames), AV_OPT_TYPE_INT, { .i64 = 8 }, 0, 1024, VE },
+    { "stall_timeout", "seconds with the input queue full and no encoded output before the "
+                       "encoder fails with an error instead of waiting; 0 = never",
+        OFFSET(stall_timeout), AV_OPT_TYPE_INT, { .i64 = 10 }, 0, 3600, VE },
     { "zerocopy_in", "pass FFmpeg's frame memory to the HW encoder without a packing copy "
                      "when the image is already tightly packed (0 = always copy)",
         OFFSET(zerocopy_in), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE },
@@ -51,6 +55,13 @@ static const enum AVPixelFormat sima_enc_pix_fmts[] = {
     AV_PIX_FMT_NV12,
     AV_PIX_FMT_YUV420P,
     AV_PIX_FMT_NONE,
+};
+
+/* -g defaults to "unset" (FFmpeg's generic default is 12, far too short for
+ * these streams); unset keeps the hardware's frame-rate-derived GOP. */
+static const FFCodecDefault sima_enc_defaults[] = {
+    { "g", "-1" },
+    { NULL },
 };
 
 static const AVClass sima_enc_class = {
@@ -71,6 +82,7 @@ const FFCodec ff_##ctype##_sima_encoder = {                               \
     .p.priv_class   = &sima_enc_class,                                    \
     .p.wrapper_name = "sima",                                             \
     .priv_data_size = sizeof(SimaEncContext),                            \
+    .defaults       = sima_enc_defaults,                                  \
     .init           = ff_sima_enc_init,                                   \
     FF_CODEC_RECEIVE_PACKET_CB(ff_sima_enc_receive_packet),               \
     .close          = ff_sima_enc_close,                                  \

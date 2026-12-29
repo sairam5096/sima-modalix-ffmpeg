@@ -43,6 +43,7 @@ typedef struct SimaEncContext {
     /* Extra GStreamer properties appended to the encode element, e.g.
      * "ip-queue-max-buffers=8" to shrink the per-stream encoder CMA pool. */
     const char *extra_props;
+    int stall_timeout;            /* s with queue full + no output before failing; 0 = never */
     void *priv;                   /* opaque -> SimaEncPriv (C++) */
 } SimaEncContext;
 

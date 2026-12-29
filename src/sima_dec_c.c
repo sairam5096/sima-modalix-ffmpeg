@@ -73,7 +73,11 @@ static const AVOption options[] = {
                     "downstream SiMa encoder can use them without a repacking copy "
                     "(0 = use FFmpeg's padded default layout)",
         OFFSET(packed_out), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
-    { "decoder", "GStreamer decode element (e.g. simaaidecoder, neatdecoder); empty = auto",
+    { "stall_timeout", "seconds without any decoded frame (while input is queued) before "
+                       "the decoder fails with an error instead of waiting; 0 = never",
+        OFFSET(stall_timeout), AV_OPT_TYPE_INT, { .i64 = 10 }, 0, 3600, VD },
+    { "decoder", "GStreamer decode element; empty = auto (neatdecoder). The legacy "
+                 "simaaidecoder is only used when named here explicitly",
         OFFSET(decoder_element), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, VD },
     { "props", "extra GStreamer properties appended to the decode element "
                "(e.g. \"dec-fps=10 decoder-tuning=low-memory memory-opt=true\")",
